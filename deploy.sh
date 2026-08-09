@@ -50,7 +50,7 @@ command -v systemctl >/dev/null 2>&1 || die "未检测到 systemctl（systemd）
 
 # ---------- 2. 安装 Python 依赖 ----------
 PYTHON_BIN="$(command -v python3)"
-check_deps() { "$PYTHON_BIN" -c "import huawei_lte_api, requests" >/dev/null 2>&1; }
+check_deps() { "$PYTHON_BIN" -c "import huawei_lte_api, requests, lark_oapi" >/dev/null 2>&1; }
 
 install_via_venv() {
     warn "改用 venv 方式安装依赖（应对 externally-managed-environment 限制）..."

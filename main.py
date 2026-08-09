@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""华为 4G CPE 短信 → 飞书群机器人 转发程序（树莓派适用）
+"""华为 4G CPE 短信 → 飞书 双向程序（树莓派适用）
 
 功能
 ----
@@ -10,14 +10,19 @@
 3. 已用量达到阈值（默认 80%）时自动清理旧短信，防止"收件箱满导致
    收不到新短信"。清理只删除"已成功转发到飞书"的短信，并始终保留
    最新的 keep_newest 条。
+4. （可选）在飞书里直接指挥机器人发短信：给飞书机器人发
+   "手机号+内容"，程序调用 CPE 发送短信并回复发送状态。
+   需在飞书开放平台创建企业自建应用（长连接模式，无需公网 IP），
+   并在 config.ini 的 [feishu_app] 中填写 app_id/app_secret。
 
 用法
 ----
-    python3 main.py --config config.ini                # 常驻轮询
+    python3 main.py --config config.ini                # 常驻轮询（配置了飞书应用时同时监听发送指令）
     python3 main.py --config config.ini --info         # 查看设备与容量信息
     python3 main.py --config config.ini --once         # 只跑一轮（可配合 cron）
     python3 main.py --config config.ini --clean-now    # 立即清理旧短信
     python3 main.py --config config.ini --test-feishu  # 测试飞书连通性
+    python3 main.py --config config.ini --send 13800138000 "你好"  # 命令行直接发短信
 
 依赖：pip3 install -r requirements.txt
 """
@@ -33,7 +38,9 @@ import json
 import logging
 import math
 import os
+import re
 import sys
+import threading
 import time
 from datetime import datetime
 from urllib.parse import quote, urlparse
@@ -177,6 +184,11 @@ def load_config(path: str) -> argparse.Namespace:
     cfg.webhook = cp.get("feishu", "webhook", fallback="").strip()
     cfg.secret = cp.get("feishu", "secret", fallback="").strip()
 
+    # 飞书自建应用（可选）：用于在飞书里接收"发短信"指令
+    cfg.app_id = cp.get("feishu_app", "app_id", fallback="").strip()
+    cfg.app_secret = cp.get("feishu_app", "app_secret", fallback="").strip()
+    cfg.max_sms_len = cp.getint("feishu_app", "max_sms_len", fallback=140)
+
     cfg.interval = cp.getfloat("run", "interval", fallback=30)
     cfg.first_run_forward_all = cp.getboolean("run", "first_run_forward_all", fallback=True)
     cfg.state_file = cp.get("run", "state_file", fallback="state.json")
@@ -231,6 +243,169 @@ def read_capacity(client: Client):
             )
         return used, local_max
     return None, None
+
+
+def _poll_send_status(client: Client, timeout: int = 20):
+    """轮询 /api/sms/send-status 获取最近一条短信的发送结果。
+
+    常见固件定义：SendStatus 0=发送中，1=发送成功，2=发送失败。
+    返回 True=成功 / False=失败 / None=设备未提供该接口或超时未知。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            data = client.sms.send_status() or {}
+        except Exception:
+            return None
+        if not isinstance(data, dict) or data.get("SendStatus") is None:
+            return None
+        st = safe_int(data.get("SendStatus"), -1)
+        if st == 1:
+            return True
+        if st == 2:
+            return False
+        time.sleep(1)
+    return None
+
+
+def send_sms_via_cpe(cfg: argparse.Namespace, phone: str, content: str):
+    """通过 CPE 发送短信，返回 (是否成功, 状态描述)"""
+    conn = Connection(build_connection_url(cfg), timeout=cfg.timeout)
+    try:
+        client = Client(conn)
+        try:
+            client.sms.send_sms(phone_numbers=[phone], message=content)
+        except Exception as exc:
+            return False, "发送指令被设备拒绝: %s" % exc
+        result = _poll_send_status(client)
+        if result is True:
+            return True, "发送成功（设备已确认发出）"
+        if result is False:
+            return False, "发送失败（设备报告失败，请检查 SIM 卡状态/话费/信号）"
+        return True, "发送指令已被设备接受，最终投递结果未知（该固件不提供发送状态）"
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 飞书指令监听：在飞书里给机器人发 "手机号 内容"，自动调用 CPE 发短信并回复状态
+# ---------------------------------------------------------------------------
+
+HELP_TEXT = (
+    "用法：直接发送「手机号 短信内容」\n"
+    "例如：13800138000 你好，下午三点开会\n"
+    "说明：号码与内容之间用空格分隔；群聊中请先 @机器人"
+)
+
+_recent_msg_ids: list = []  # 事件去重
+_msg_id_lock = threading.Lock()
+
+
+def parse_send_command(text: str):
+    """解析「手机号 内容」格式，返回 (phone, content)；不合法返回 None"""
+    text = re.sub(r"@_user_\d+", " ", text or "")  # 去掉群聊 @机器人 的占位符
+    text = re.sub(r"^\s*发\s*送?\s*", "", text.strip())  # 容忍"发/发送"前缀
+    m = re.match(r"^(\+?\d{5,20})\s+([\s\S]+)$", text.strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2).strip()
+
+
+def start_feishu_listener(cfg: argparse.Namespace) -> bool:
+    """启动飞书长连接监听（后台线程）。配置不完整或 SDK 缺失时返回 False"""
+    if not (cfg.app_id and cfg.app_secret):
+        LOG.info("未配置 [feishu_app] 的 app_id/app_secret，跳过飞书指令监听")
+        return False
+    try:
+        import lark_oapi as lark
+        from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+    except ImportError:
+        LOG.warning("未安装 lark-oapi（pip3 install lark-oapi），飞书指令监听不可用")
+        return False
+
+    lark_client = lark.Client.builder().app_id(cfg.app_id).app_secret(cfg.app_secret).build()
+
+    def reply_text(message_id: str, text: str) -> None:
+        try:
+            req = (
+                lark.api.im.v1.ReplyMessageRequest.builder()
+                .message_id(message_id)
+                .request_body(
+                    lark.api.im.v1.ReplyMessageRequestBody.builder()
+                    .msg_type("text")
+                    .content(json.dumps({"text": text}, ensure_ascii=False))
+                    .build()
+                )
+                .build()
+            )
+            resp = lark_client.im.v1.message.reply(req)
+            if not resp.success():
+                LOG.warning("飞书回复失败: code=%s msg=%s", resp.code, resp.msg)
+        except Exception as exc:
+            LOG.warning("飞书回复异常: %s", exc)
+
+    def on_message(data: P2ImMessageReceiveV1) -> None:
+        try:
+            message = data.event.message
+            message_id = message.message_id
+            with _msg_id_lock:
+                if message_id in _recent_msg_ids:
+                    return
+                _recent_msg_ids.append(message_id)
+                if len(_recent_msg_ids) > 200:
+                    del _recent_msg_ids[:100]
+            if message.message_type != "text":
+                reply_text(message_id, "只支持文本消息。" + HELP_TEXT)
+                return
+            text = json.loads(message.content or "{}").get("text", "")
+            parsed = parse_send_command(text)
+            if not parsed:
+                reply_text(message_id, "格式不对哦。\n" + HELP_TEXT)
+                return
+            phone, content = parsed
+            if len(content) > cfg.max_sms_len:
+                reply_text(
+                    message_id,
+                    "内容过长（%d 字），请精简到 %d 字以内再发" % (len(content), cfg.max_sms_len),
+                )
+                return
+            reply_text(message_id, "收到，正在通过 CPE 发送短信给 %s …" % phone)
+            ok, status = send_sms_via_cpe(cfg, phone, content)
+            LOG.info("飞书指令发短信 → %s：%s", phone, status)
+            reply_text(
+                message_id,
+                "【短信发送%s】\n收件人: %s\n内容: %s\n状态: %s"
+                % ("成功" if ok else "失败", phone, content, status),
+            )
+        except Exception as exc:
+            LOG.error("处理飞书消息事件失败: %s", exc)
+
+    def run_listener() -> None:
+        while True:
+            try:
+                event_handler = (
+                    lark.EventDispatcherHandler.builder("", "")
+                    .register_p2_im_message_receive_v1(on_message)
+                    .build()
+                )
+                ws_client = lark.ws.Client(
+                    cfg.app_id,
+                    cfg.app_secret,
+                    event_handler=event_handler,
+                    log_level=lark.LogLevel.WARNING,
+                )
+                ws_client.start()
+            except Exception as exc:
+                LOG.warning("飞书长连接断开: %s，5 秒后重连", exc)
+            time.sleep(5)
+
+    thread = threading.Thread(target=run_listener, name="feishu-listener", daemon=True)
+    thread.start()
+    LOG.info("飞书指令监听已启动（长连接模式）")
+    return True
 
 
 def forward_new_messages(client: Client, state: State, bot: FeishuBot, forward_all: bool) -> int:
@@ -402,6 +577,8 @@ def main() -> None:
         help="立即清理旧短信（忽略阈值；仍保留最新 keep_newest 条、只删已转发的）",
     )
     parser.add_argument("--test-feishu", action="store_true", help="向飞书发送一条测试消息后退出")
+    parser.add_argument("--send", nargs=2, metavar=("手机号", "内容"),
+                        help="通过 CPE 直接发送一条短信后退出（不依赖飞书）")
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -427,6 +604,11 @@ def main() -> None:
             print("飞书发送%s" % ("成功" if ok else "失败，请检查 webhook/签名密钥/关键词设置"))
             return
 
+        if args.send:
+            ok, status = send_sms_via_cpe(cfg, args.send[0], args.send[1])
+            print("发送%s：%s" % ("成功" if ok else "失败", status))
+            return
+
         state = State(cfg.state_file)
 
         if args.clean_now:
@@ -450,6 +632,7 @@ def main() -> None:
             cfg.threshold * 100,
             cfg.keep_newest,
         )
+        start_feishu_listener(cfg)
         while True:
             try:
                 run_cycle(cfg, state, bot)
