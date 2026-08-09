@@ -1,0 +1,16 @@
+[Unit]
+Description=Huawei CPE SMS to Feishu forwarder
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+; 本项目以 root 用户运行；若项目目录不在 /root 下，请同步修改下面三处路径
+User=root
+WorkingDirectory=/root/huawei-sms2feishu
+ExecStart=/usr/bin/python3 /root/huawei-sms2feishu/main.py --config /root/huawei-sms2feishu/config.ini
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
